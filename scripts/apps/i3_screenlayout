@@ -122,20 +122,37 @@ get_monitor_details() {
   local xrandr_out="$2"
 
   printf '%s\n' "$xrandr_out" | awk -v m="$mon" '
-    function pick_max_rate(line,   n, i, tok, val, max_val, max_r) {
+    function pick_max_rate(line,   n, i, tok, val, max_val, max_r, pref_r, prev_r) {
       n = split(line, parts, /[[:space:]]+/)
       max_val = 0
       max_r = ""
+      pref_r = ""
+      prev_r = ""
       for (i = 2; i <= n; i++) {
         tok = parts[i]
+        if (tok ~ /^[+*]+$/) {
+          if (index(tok, "+") > 0 && prev_r != "" && pref_r == "") {
+            pref_r = prev_r
+          }
+          continue
+        }
+        has_plus = (index(tok, "+") > 0)
         gsub(/[*+]/, "", tok)
         if (tok ~ /^[0-9]+(\.[0-9]+)?$/) {
+          prev_r = tok
+          if (has_plus && pref_r == "") {
+            pref_r = tok
+          }
           val = tok + 0
           if (val > max_val) {
             max_val = val
             max_r = tok
           }
         }
+      }
+      if (pref_r != "") {
+        sub(/\.0+$/, "", pref_r)
+        return pref_r
       }
       if (max_r != "") {
         sub(/\.0+$/, "", max_r)
@@ -317,7 +334,6 @@ apply_layout() {
 
   local monitor_specs=()
   local primary_mon=""
-  local primary_spec=""
   local primary_area=0
   local incomplete_topology=0
 
@@ -348,8 +364,10 @@ apply_layout() {
     local log_h="$height"
     local scale_ui="1.0"
     local dpi=0
+    local is_laptop=0
 
     if is_laptop_monitor "$mon"; then
+      is_laptop=1
       read -r scale_xr log_w log_h scale_ui dpi < <(calculate_laptop_scale "$width" "$height" "$width_mm" "$height_mm")
       if [[ "$scale_xr" != "1x1" ]]; then
         log "Monitor de laptop detectado: ${mon} (${mode}, DPI: ${dpi}, escala visual: ${scale_ui}x, xrandr: ${scale_xr}, resolucion logica: ${log_w}x${log_h})"
@@ -361,12 +379,11 @@ apply_layout() {
     fi
 
     local area=$((width * height))
-    monitor_specs+=("${log_w}|${mon}|${mode}|${rate}|${scale_xr}|${log_h}")
+    monitor_specs+=("${is_laptop}|${log_w}|${mon}|${mode}|${rate}|${scale_xr}|${log_h}")
 
     if (( area > primary_area )) || [[ -z "$primary_mon" ]]; then
       primary_area=$area
       primary_mon="$mon"
-      primary_spec="${log_w}|${mon}|${mode}|${rate}|${scale_xr}|${log_h}|1"
     fi
   done
 
@@ -376,18 +393,29 @@ apply_layout() {
     return 0
   fi
 
-  local ordered_specs=()
-  if ((${#monitor_specs[@]} == 1)); then
-    ordered_specs+=("${primary_spec}")
-  else
-    while IFS='|' read -r log_w mon mode rate scale_xr log_h; do
-      if [[ "$mon" != "$primary_mon" ]]; then
-        ordered_specs+=("${log_w}|${mon}|${mode}|${rate}|${scale_xr}|${log_h}|0")
-      fi
-    done < <(printf '%s\n' "${monitor_specs[@]}" | sort -s -n -t '|' -k1,1)
+  local grouped_specs=()
+  local raw_spec
+  for raw_spec in "${monitor_specs[@]}"; do
+    local is_laptop log_w mon mode rate scale_xr log_h
+    IFS='|' read -r is_laptop log_w mon mode rate scale_xr log_h <<< "$raw_spec"
 
-    ordered_specs+=("${primary_spec}")
-  fi
+    local is_prim=0
+    local sort_group=1
+    if [[ "$mon" == "$primary_mon" ]]; then
+      is_prim=1
+      sort_group=2
+    fi
+    if [[ "$is_laptop" -eq 1 ]]; then
+      sort_group=0
+    fi
+
+    grouped_specs+=("${sort_group}|${log_w}|${mon}|${mode}|${rate}|${scale_xr}|${log_h}|${is_prim}")
+  done
+
+  local ordered_specs=()
+  while IFS='|' read -r _group log_w mon mode rate scale_xr log_h is_prim; do
+    ordered_specs+=("${log_w}|${mon}|${mode}|${rate}|${scale_xr}|${log_h}|${is_prim}")
+  done < <(printf '%s\n' "${grouped_specs[@]}" | sort -s -n -t '|' -k1,1 -k2,2)
 
   local desired_signature="scale=${LAPTOP_SCALE};disc=0"
   local sig_spec
@@ -403,7 +431,31 @@ apply_layout() {
       saved_signature="$(< "$state_file")"
     fi
 
+    local positions_match=1
+    local check_x=0
+    local check_spec
+    for check_spec in "${ordered_specs[@]}"; do
+      local c_log_w c_mon _c_mode _c_rate _c_scale _c_log_h _c_prim
+      IFS='|' read -r c_log_w c_mon _c_mode _c_rate _c_scale _c_log_h _c_prim <<< "$check_spec"
+      if ! printf '%s\n' "$xrandr_out" | awk -v m="$c_mon" -v x="$check_x" '
+        $1 == m && $2 == "connected" {
+          if (match($0, /[0-9]+x[0-9]+\+([0-9]+)\+([0-9]+)/, pos)) {
+            if (pos[1] == x && pos[2] == 0) {
+              found = 1
+            }
+          }
+          exit
+        }
+        END { exit(found ? 0 : 1) }
+      '; then
+        positions_match=0
+        break
+      fi
+      check_x=$((check_x + c_log_w))
+    done
+
     if [[ $incomplete_topology -eq 0 \
+       && $positions_match -eq 1 \
        && -n "$saved_signature" \
        && "$saved_signature" == "$desired_signature" \
        && ${#inactive_connected[@]} -eq 0 \
@@ -449,7 +501,7 @@ apply_layout() {
 
     local tail_args=(--pos "${x_pos}x0" --rotate normal)
     if [[ "$scale_xr" != "1x1" ]]; then
-      tail_args+=(--scale "$scale_xr" --panning "${log_w}x${log_h}+${x_pos}+0")
+      tail_args+=(--scale "$scale_xr")
     fi
 
     xrandr_args+=("${base_args[@]}" "${rate_args[@]}" "${tail_args[@]}")
@@ -459,7 +511,7 @@ apply_layout() {
     if [[ "$is_prim" -eq 1 ]]; then
       xrandr_args_auto+=(--primary)
     fi
-    xrandr_args_auto+=(--auto)
+    xrandr_args_auto+=(--auto --scale 1x1)
     if [[ -n "$prev_mon" ]]; then
       xrandr_args_auto+=(--right-of "$prev_mon")
     fi
@@ -475,7 +527,7 @@ apply_layout() {
     fi
     line+=" --pos ${x_pos}x0 --rotate normal"
     if [[ "$scale_xr" != "1x1" ]]; then
-      line+=" --scale ${scale_xr} --panning ${log_w}x${log_h}+${x_pos}+0"
+      line+=" --scale ${scale_xr}"
     fi
     line+=" \\"
 
